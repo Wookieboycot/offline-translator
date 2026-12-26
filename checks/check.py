@@ -188,7 +188,10 @@ def malware(version):
         scan = ["clamscan"]
     else:
         require(shutil.which("docker"), "ClamAV isn't installed here")
-        scan = ["docker", "run", "--rm", "--network", "none", "-v", f"{folder}:{folder}:ro", "clamav/clamav:stable", "clamscan"]
+        # The list that comes with it can be weeks old, so the newest one is fetched first. The scan itself runs without a network.
+        lists = ["-v", "malware-lists:/var/lib/clamav"]
+        run("docker", "run", "--rm", *lists, "clamav/clamav:stable", "freshclam")
+        scan = ["docker", "run", "--rm", "--network", "none", *lists, "-v", f"{folder}:{folder}:ro", "clamav/clamav:stable", "clamscan"]
     about = run(*scan, "--version").strip()
     dated = re.search(r"/(\d+)/\w{3} (\w{3})\s+(\d+) [\d:]+ (\d{4})", about)
     require(dated, f"ClamAV has no list of known malware: {about}")
