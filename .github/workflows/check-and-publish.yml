@@ -16,7 +16,9 @@ on:
 permissions:
   contents: write
 
-concurrency: check-and-publish
+concurrency:
+  group: check-and-publish
+  queue: max
 
 jobs:
   check-and-publish:
@@ -27,15 +29,18 @@ jobs:
       REPO: repos/${{ github.repository }}
       PAGE: ${{ github.event.repository.default_branch }}
       BY_HAND: ${{ github.event.release.id }}
+      HAND_TAG: ${{ github.event.release.tag_name }}
     steps:
       - name: Get the version
         run: |
           if [ -n "$BY_HAND" ]; then
-            gh api --method PATCH "$REPO/releases/$BY_HAND" -F draft=true --silent
+            for try in 1 2 3 4 5; do gh api --method PATCH "$REPO/releases/$BY_HAND" -F draft=true --silent && break; sleep 10; done
+            [ "$(gh api "$REPO/releases/$BY_HAND" --jq .draft)" = true ]
             mkdir version
-            gh api "$REPO/releases/$BY_HAND/assets?per_page=100" --jq '.[] | "\(.id) \(.name)"' | while read -r asset name; do
+            gh api "$REPO/releases/$BY_HAND/assets?per_page=100" --jq '.[] | "\(.id) \(.name)"' > files.txt
+            while read -r asset name; do
               gh api -H "Accept: application/octet-stream" "$REPO/releases/assets/$asset" > "version/$name"
-            done
+            done < files.txt
           else
             if ! gh repo clone "$GITHUB_REPOSITORY" next -- --quiet --depth 1 --branch next; then
               echo "There is no new version waiting to be published"
@@ -46,11 +51,12 @@ jobs:
           ls -l version
           name=$(jq -r .versionName version/update.json)
           if ! [[ "$name" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then echo "This isn't a version: $name"; exit 1; fi
+          if [ -n "$BY_HAND" ] && [ "$HAND_TAG" != "v$name" ]; then echo "The tag can't be $HAND_TAG, it has to be v$name"; exit 1; fi
           echo "TAG=v$name" | tee -a "$GITHUB_ENV"
 
       - name: Find the newest version that is public
         run: |
-          asset=$(gh api "$REPO/releases/latest" --jq '.assets[] | select(.name == "update.json").id' || true)
+          asset=$(gh api "$REPO/releases/latest" --jq '.assets[] | select(.name == "update.json").id' 2> problem.txt) || grep -q "HTTP 404" problem.txt
           previous=0
           if [[ "$asset" =~ ^[0-9]+$ ]]; then
             previous=$(gh api -H "Accept: application/octet-stream" "$REPO/releases/assets/$asset" | jq .versionCode)
@@ -77,8 +83,12 @@ jobs:
             echo "[See how the checks went]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
           } > notes.md
           if [ -n "$BY_HAND" ]; then
+            gh api "$REPO/releases/$BY_HAND/assets?per_page=100" --jq '.[] | "\(.id) \(.name)"' | diff files.txt - || { echo "Its files can't change while they are checked"; exit 1; }
             gh api --method PATCH "$REPO/releases/$BY_HAND" -F draft=false -f make_latest=true -F body=@notes.md --jq .html_url
           else
             gh release create "$TAG" version/* --repo "$GITHUB_REPOSITORY" --target "$PAGE" --title "${TAG#v}" --notes-file notes.md --latest
-            gh api --method DELETE "$REPO/git/refs/heads/next"
+            # Something newer may have arrived while this one was checked, and that has to stay.
+            if [ "$(gh api "$REPO/git/ref/heads/next" --jq .object.sha)" = "$(git -C next rev-parse HEAD)" ]; then
+              gh api --method DELETE "$REPO/git/refs/heads/next"
+            fi
           fi

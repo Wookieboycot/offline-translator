@@ -14,20 +14,23 @@ import argparse
 import datetime
 import glob
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
-import tempfile
+import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ElementTree
 import zipfile
 
 ANDROID = "{http://schemas.android.com/apk/res/android}"
 OSV = "https://api.osv.dev/v1"
-GOOGLE_MAVEN = "https://dl.google.com/dl/android/maven2"
+GOOGLE = "https://dl.google.com/dl/android/maven2"
+MAVEN_CENTRAL = "https://repo1.maven.org/maven2"
 
 
 class Failed(Exception):
@@ -61,8 +64,15 @@ def tool(name):
 def fetch(address, body=None):
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(address, data, {"Content-Type": "application/json"} if data else {})
-    with urllib.request.urlopen(request, timeout=60) as answer:
-        return answer.read()
+    for pause in (15, 30, 60, 0):
+        try:
+            with urllib.request.urlopen(request, timeout=60) as answer:
+                return answer.read()
+        except urllib.error.HTTPError as problem:
+            # The places with the originals ask for some patience now and then. Anything else is a reason to stop.
+            if not pause or problem.code not in (429, 502, 503, 504):
+                raise
+            time.sleep(pause)
 
 
 class Version:
@@ -74,6 +84,8 @@ class Version:
         require(len(apps) == 1, f"There should be one app, and there are {len(apps)}")
         self.name = apps[0]
         self.apk = os.path.join(folder, self.name)
+        extra = set(os.listdir(folder)) - {self.name, "update.json", "libraries.txt"}
+        require(not extra, f"Files that don't belong to a version: {', '.join(sorted(extra))}")
         with open(os.path.join(folder, "update.json"), encoding="utf-8") as file:
             self.update = json.load(file)
         with open(os.path.join(folder, "libraries.txt"), encoding="utf-8") as file:
@@ -132,8 +144,34 @@ def openings(version):
     return ", ".join(sorted(name.rsplit(".", 1)[-1] for name in ways_in))
 
 
+def addresses(version):
+    """Knows no other places on the internet than the expected ones"""
+    known, places, code = version.expected["addresses"], {}, b""
+    with zipfile.ZipFile(version.apk) as app:
+        for name in app.namelist():
+            if re.fullmatch(r"classes\d*\.dex|.*\.xml|resources\.arsc", name):
+                data = app.read(name)
+                code += data if name.endswith(".dex") else b""
+                for text in (data, data.replace(b"\0", b"")):
+                    for place in re.findall(rb"(?i)https?://([a-z0-9-]+(?:\.[a-z0-9-]+)+)", text):
+                        places[place.decode().lower()] = name
+    new = [f"{place} in {name}" for place, name in sorted(places.items()) if place not in known]
+    require(not new, f"New addresses: {', '.join(new)}")
+    updates = f"https://github.com/{version.repository}/releases/latest/download/update.json"
+    require(updates.encode() in code, "It doesn't look for new versions on this page")
+    return f"{len(places)}, and it looks for new versions at {updates}"
+
+
+def published(library, release):
+    """A library just as its makers publish it."""
+    group, artifact = library.split(":")
+    shelf = GOOGLE if group.startswith(("androidx.", "com.google.")) else MAVEN_CENTRAL
+    return fetch(f"{shelf}/{group.replace('.', '/')}/{artifact}/{release}/{artifact}-{release}.aar")
+
+
 def native(version):
     """Holds no program parts of unknown origin"""
+    originals = {}
     with zipfile.ZipFile(version.apk) as app:
         names = app.namelist()
         code = {name for name in names if re.fullmatch(r"classes\d*\.dex", name)}
@@ -148,16 +186,14 @@ def native(version):
         require(not extra, f"Unexpected program parts: {', '.join(sorted(extra))}")
         for name, library in known.items():
             require(name in inside, f"{name} is missing")
-            group, artifact = library.split(":")
             release = [line.split(":")[2] for line in version.libraries if line.startswith(library + ":")]
             require(len(release) == 1, f"libraries.txt doesn't say which {library} this is")
-            address = f"{GOOGLE_MAVEN}/{group.replace('.', '/')}/{artifact}/{release[0]}/{artifact}-{release[0]}.aar"
-            with tempfile.TemporaryFile() as copy:
-                copy.write(fetch(address))
-                with zipfile.ZipFile(copy) as official:
-                    original = official.read(name.replace("lib/", "jni/", 1))
-            require(original == app.read(name), f"{name} differs from Google's own copy in {library}:{release[0]}")
-    return f"{len(known)} parts, each the same as the copy that Google publishes"
+            if library not in originals:
+                originals[library] = published(library, release[0])
+            with zipfile.ZipFile(io.BytesIO(originals[library])) as official:
+                original = official.read(name.replace("lib/", "jni/", 1))
+            require(original == app.read(name), f"{name} differs from the published copy in {library}:{release[0]}")
+    return f"{len(known)} parts, each the same as the copy that its makers publish"
 
 
 def vulnerabilities(version):
@@ -198,7 +234,8 @@ def malware(version):
     made = datetime.datetime.strptime(" ".join(dated.groups()[1:]), "%b %d %Y")
     age = (datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) - made).days
     require(age <= 7, f"ClamAV's list of known malware is {age} days old")
-    shown = run(*scan, "--recursive", "--alert-broken-media=no", "--max-filesize=500M", "--max-scansize=1000M", folder)
+    # Without a limit on time, and with an alarm when something is too big, nothing is left out without a word.
+    shown = run(*scan, "--recursive", "--alert-broken-media=no", "--max-filesize=1000M", "--max-scansize=2000M", "--max-scantime=0", "--alert-exceeds-max=yes", folder)
     known = re.search(r"Known viruses: (\d+)", shown)
     require(known and int(known[1]) > 1_000_000, "ClamAV's list of known malware looks incomplete")
     require("Infected files: 0" in shown, f"ClamAV found something: {shown[:400]}")
@@ -240,7 +277,7 @@ def giveaways(version):
                 look(name, file.read())
     with zipfile.ZipFile(version.apk) as app, open(version.apk, "rb") as file:
         for name in app.namelist():
-            if name not in version.expected["native"]:  # those are the same as Google's own, see native()
+            if name not in version.expected["native"]:  # those are the same as the published ones, see native()
                 look(name, app.read(name))
         file.seek(max(entry.header_offset + entry.compress_size for entry in app.infolist()))
         look("the signature", file.read())
@@ -248,7 +285,7 @@ def giveaways(version):
     return "The app, its texts and the files next to it"
 
 
-CHECKS = [signature, listing, permissions, openings, native, vulnerabilities, malware, giveaways]
+CHECKS = [signature, listing, permissions, openings, addresses, native, vulnerabilities, malware, giveaways]
 
 
 def main():
