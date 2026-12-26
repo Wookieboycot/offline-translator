@@ -1,0 +1,33 @@
+{
+  "package": "app.twopebbles.translator",
+  "certificate": "fe8b898e855164dd79202d908a7c7b9227977b26f3c541b8702499266f56c8a9",
+  "permissions": [
+    "android.permission.INTERNET",
+    "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.REQUEST_INSTALL_PACKAGES",
+    "app.twopebbles.translator.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+  ],
+  "exported": [
+    "translator.app.MainActivity",
+    "translator.app.SelectedTextActivity",
+    "androidx.profileinstaller.ProfileInstallReceiver"
+  ],
+  "native": {
+    "lib/arm64-v8a/libtranslate_jni.so": "com.google.mlkit:translate",
+    "lib/arm64-v8a/liblanguage_id_l2c_jni.so": "com.google.mlkit:language-id",
+    "lib/arm64-v8a/libandroidx.graphics.path.so": "androidx.graphics:graphics-path"
+  },
+  "authors": {
+    "d919d295b7da41da": "Android itself, in the libraries that talk to Google's services",
+    "4191c421a8935012": "an author named in assets/licences.txt",
+    "94691f5b99ab8c54": "an author named in assets/licences.txt",
+    "8dc7a4227947aa4e": "an author named in assets/licences.txt",
+    "59190f05e806055f": "an author named in assets/licences.txt",
+    "4bafcb8c075f0e3a": "an author named in assets/licences.txt",
+    "3c51116159b668a4": "an author named in assets/licences.txt",
+    "91ebb2ac58111485": "an author named in assets/licences.txt",
+    "3e548480439b9baa": "an author named in assets/licences.txt",
+    "bd85be195d290e3f": "an author named in assets/licences.txt",
+    "81e892cd8e92203a": "an author named in assets/licences.txt"
+  }
+}

@@ -1,0 +1,70 @@
+name: Check and publish
+
+# Nothing here goes public without passing the security checks in checks/check.py.
+#
+# A new version is added as a draft release, which only the owner can see. This looks it over, and publishes it only when
+# every check has passed. A version that is published by hand is taken back first, and then goes through the same checks.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The version to check, such as v1.0
+        required: true
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency: check-and-publish
+
+jobs:
+  check-and-publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      REPO: repos/${{ github.repository }}
+    steps:
+      - name: Get the version, and make sure nobody else can see it yet
+        run: |
+          id=$(gh api "$REPO/releases?per_page=100" | jq -r --arg tag "$TAG" 'map(select(.tag_name == $tag))[0].id // empty')
+          if [ -z "$id" ]; then echo "There is no version $TAG"; exit 1; fi
+          gh api --method PATCH "$REPO/releases/$id" -F draft=true --silent
+          echo "RELEASE=$id" >> "$GITHUB_ENV"
+          mkdir version
+          gh api "$REPO/releases/$id/assets?per_page=100" --jq '.[] | "\(.id) \(.name)"' | while read -r asset name; do
+            gh api -H "Accept: application/octet-stream" "$REPO/releases/assets/$asset" > "version/$name"
+          done
+          ls -l version
+
+      - name: Find the newest version that is public
+        run: |
+          asset=$(gh api "$REPO/releases/latest" --jq '.assets[] | select(.name == "update.json").id' || true)
+          previous=0
+          if [ -n "$asset" ] && [ "$asset" -eq "$asset" ] 2> /dev/null; then
+            previous=$(gh api -H "Accept: application/octet-stream" "$REPO/releases/assets/$asset" | jq .versionCode)
+          fi
+          echo "PREVIOUS=$previous" | tee -a "$GITHUB_ENV"
+
+      - name: Run the security checks
+        run: |
+          gh repo clone "$GITHUB_REPOSITORY" page -- --quiet --depth 1 --branch "${{ github.event.repository.default_branch }}"
+          python3 page/checks/check.py version --tag "$TAG" --repository "$GITHUB_REPOSITORY" --previous "$PREVIOUS" --report report.md
+
+      - name: Show the report
+        if: always()
+        run: if [ -f report.md ]; then cat report.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Publish it, with the report
+        run: |
+          {
+            jq -r '.notes[] | "- " + .' version/update.json
+            echo
+            cat report.md
+            echo
+            echo "[See how the checks went]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          } > notes.md
+          gh api --method PATCH "$REPO/releases/$RELEASE" -F draft=false -f make_latest=true -F body=@notes.md --jq .html_url
