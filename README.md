@@ -18,7 +18,7 @@ The app looks here for new versions by itself, and asks before it installs one.
 
 ## How every version is checked
 
-A new version starts as a draft that nobody else can see. [A set of checks](checks/check.py) looks it over, and [only when all of them pass](.github/workflows/check-and-publish.yml) is it published, with the report next to it:
+[A set of checks](checks/check.py) looks every new version over, and [only when all of them pass](.github/workflows/check-and-publish.yml) can it be published, with the report next to it:
 
 - It is signed with the app's own key, and the file is exactly the one that `update.json` describes.
 - It asks for no other permissions than the internet, for languages and updates, and installing its own updates.

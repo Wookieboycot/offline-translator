@@ -2,15 +2,14 @@ name: Check and publish
 
 # Nothing here goes public without passing the security checks in checks/check.py.
 #
-# A new version is added as a draft release, which only the owner can see. This looks it over, and publishes it only when
-# every check has passed. A version that is published by hand is taken back first, and then goes through the same checks.
+# A new version arrives in the folder "version" on the branch "next", and is checked right away. It is published only when
+# the owner starts this with the button "Run workflow", and only if the same files pass every check again.
+# A version that is published by hand is taken back first, and then goes through the same checks.
 
 on:
+  push:
+    branches: [next]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: The version to check, such as v1.0
-        required: true
   release:
     types: [published]
 
@@ -25,33 +24,42 @@ jobs:
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ inputs.tag || github.event.release.tag_name }}
       REPO: repos/${{ github.repository }}
+      PAGE: ${{ github.event.repository.default_branch }}
+      BY_HAND: ${{ github.event.release.id }}
     steps:
-      - name: Get the version, and make sure nobody else can see it yet
+      - name: Get the version
         run: |
-          id=$(gh api "$REPO/releases?per_page=100" | jq -r --arg tag "$TAG" 'map(select(.tag_name == $tag))[0].id // empty')
-          if [ -z "$id" ]; then echo "There is no version $TAG"; exit 1; fi
-          gh api --method PATCH "$REPO/releases/$id" -F draft=true --silent
-          echo "RELEASE=$id" >> "$GITHUB_ENV"
-          mkdir version
-          gh api "$REPO/releases/$id/assets?per_page=100" --jq '.[] | "\(.id) \(.name)"' | while read -r asset name; do
-            gh api -H "Accept: application/octet-stream" "$REPO/releases/assets/$asset" > "version/$name"
-          done
+          if [ -n "$BY_HAND" ]; then
+            gh api --method PATCH "$REPO/releases/$BY_HAND" -F draft=true --silent
+            mkdir version
+            gh api "$REPO/releases/$BY_HAND/assets?per_page=100" --jq '.[] | "\(.id) \(.name)"' | while read -r asset name; do
+              gh api -H "Accept: application/octet-stream" "$REPO/releases/assets/$asset" > "version/$name"
+            done
+          else
+            if ! gh repo clone "$GITHUB_REPOSITORY" next -- --quiet --depth 1 --branch next; then
+              echo "There is no new version waiting to be published"
+              exit 1
+            fi
+            mv next/version version
+          fi
           ls -l version
+          name=$(jq -r .versionName version/update.json)
+          if ! [[ "$name" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then echo "This isn't a version: $name"; exit 1; fi
+          echo "TAG=v$name" | tee -a "$GITHUB_ENV"
 
       - name: Find the newest version that is public
         run: |
           asset=$(gh api "$REPO/releases/latest" --jq '.assets[] | select(.name == "update.json").id' || true)
           previous=0
-          if [ -n "$asset" ] && [ "$asset" -eq "$asset" ] 2> /dev/null; then
+          if [[ "$asset" =~ ^[0-9]+$ ]]; then
             previous=$(gh api -H "Accept: application/octet-stream" "$REPO/releases/assets/$asset" | jq .versionCode)
           fi
           echo "PREVIOUS=$previous" | tee -a "$GITHUB_ENV"
 
       - name: Run the security checks
         run: |
-          gh repo clone "$GITHUB_REPOSITORY" page -- --quiet --depth 1 --branch "${{ github.event.repository.default_branch }}"
+          gh repo clone "$GITHUB_REPOSITORY" page -- --quiet --depth 1 --branch "$PAGE"
           python3 page/checks/check.py version --tag "$TAG" --repository "$GITHUB_REPOSITORY" --previous "$PREVIOUS" --report report.md
 
       - name: Show the report
@@ -59,6 +67,7 @@ jobs:
         run: if [ -f report.md ]; then cat report.md >> "$GITHUB_STEP_SUMMARY"; fi
 
       - name: Publish it, with the report
+        if: github.event_name != 'push'
         run: |
           {
             jq -r '.notes[] | "- " + .' version/update.json
@@ -67,4 +76,9 @@ jobs:
             echo
             echo "[See how the checks went]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
           } > notes.md
-          gh api --method PATCH "$REPO/releases/$RELEASE" -F draft=false -f make_latest=true -F body=@notes.md --jq .html_url
+          if [ -n "$BY_HAND" ]; then
+            gh api --method PATCH "$REPO/releases/$BY_HAND" -F draft=false -f make_latest=true -F body=@notes.md --jq .html_url
+          else
+            gh release create "$TAG" version/* --repo "$GITHUB_REPOSITORY" --target "$PAGE" --title "${TAG#v}" --notes-file notes.md --latest
+            gh api --method DELETE "$REPO/git/refs/heads/next"
+          fi
